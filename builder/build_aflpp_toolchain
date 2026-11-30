@@ -1,0 +1,68 @@
+#!/bin/bash
+# Build a pinned, newer AFL++ into $SRC/aflplusplus, replacing the toolchain the
+# OSS-Fuzz base-builder precompiled there — fail-open: on any failure the base
+# toolchain stays and the afl-build phase proceeds exactly as before.
+#
+# Why: the base image's AFL++ predates 5.00c. 5.x adds the bug-pass oracles
+# (AFL_LLVM_BUG_SCALAR_SLICE: arithmetic that feeds size sinks; AFL_LLVM_BUG_SLACK:
+# per-comparison tightness) and `-l ...M` tightness scheduling — the signal for
+# the length-arithmetic and off-by-one guard shapes the injected CPVs take.
+# The organizers confirmed (finals Q&A, 2026-11-03) extra/newer engines are
+# allowed when pinned in the Dockerfile and needing no network at run time; the
+# image-build phase is not charged against the run budget.
+#
+# Mirrors OSS-Fuzz's precompile_afl: build without sanitizer flags, AFL_NO_X86=1,
+# PYTHON_INCLUDE=/, then utils/aflpp_driver for libAFLDriver.a.
+set -u
+version="${AFLPP_VERSION:-v5.03c}"
+src="${SRC:-/src}"
+dest="$src/aflplusplus"
+work="$(mktemp -d)"
+marker="$dest/.crs-aflpp-version"
+backup="${AFLPP_BASE_BACKUP:-/opt/crs-aflplusplus-base}"
+
+log() { printf '[build_aflpp_toolchain] %s\n' "$*" >&2; }
+
+if [ -z "${AFLPP_UPGRADE:-1}" ] || [ "${AFLPP_UPGRADE:-1}" = "0" ]; then
+  log "AFLPP_UPGRADE=0: keeping the base-image AFL++"
+  exit 0
+fi
+
+if ! git clone --quiet --depth 1 --branch "$version" https://github.com/AFLplusplus/AFLplusplus.git "$work/aflplusplus"; then
+  log "clone of AFL++ $version failed; keeping the base-image AFL++"
+  rm -rf "$work"; exit 0
+fi
+
+(
+  cd "$work/aflplusplus" || exit 1
+  # No sanitizer flags into the fuzzer itself (precompile_afl does the same).
+  unset CFLAGS CXXFLAGS
+  export AFL_IGNORE_UNKNOWN_ENVS=1
+  make clean >/dev/null 2>&1 || true
+  AFL_NO_X86=1 PYTHON_INCLUDE=/ NO_NYX=1 NO_UNICORN_ARM64=1 make -j"$(nproc)" source-only \
+    && make -C utils/aflpp_driver \
+    && test -x ./afl-fuzz && test -x ./afl-clang-fast && test -f ./afl-compiler-rt.o && test -f ./afl-llvm-bug-pass.so \
+    && test -f ./utils/aflpp_driver/libAFLDriver.a
+) >"$work/build.log" 2>&1
+rc=$?
+if [ "$rc" -ne 0 ]; then
+  log "AFL++ $version did not build against this image's LLVM (rc=$rc); keeping the base-image AFL++"
+  tail -n 40 "$work/build.log" >&2 || true
+  rm -rf "$work"; exit 0
+fi
+
+# precompile_afl's compile_afl copies `afl-* *.txt *.a *.o *.so` and
+# libAFLDriver.a from $SRC/aflplusplus; put the driver where it expects it.
+cp "$work/aflplusplus/utils/aflpp_driver/libAFLDriver.a" "$work/aflplusplus/libAFLDriver.a"
+# Keep the base toolchain: build_afl goes back to it if a target will not compile
+# under this version, so a compile problem cannot fail the afl-build phase.
+if [ -d "$dest" ]; then
+  rm -rf "$backup"
+  mkdir -p "$(dirname "$backup")"
+  mv "$dest" "$backup"
+fi
+mv "$work/aflplusplus" "$dest"
+rm -rf "$dest/.git"
+echo "$version" > "$marker"
+rm -rf "$work"
+log "AFL++ $version installed at $dest"

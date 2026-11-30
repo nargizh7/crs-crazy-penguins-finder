@@ -1,0 +1,105 @@
+#!/bin/bash
+# Use OSS-Fuzz's AFL++ compiler wrappers and driver, preserving project flags.
+set -euo pipefail
+: "${OUT:?OUT is required}"
+export FUZZING_ENGINE=afl
+
+normal_out="$OUT"
+
+# The first `compile` leaves the target's object files in the source tree. An
+# incremental build system (autotools/make/cmake) would then just RELINK those
+# non-CmpLog objects on the second compile below, producing a companion binary
+# with no CmpLog hooks (status "unavailable-no-hooks"). Reset each source repo to
+# a clean state first so the CmpLog pass actually re-instruments every source.
+# Fail-open: the normal build's output is already in $normal_out and is never
+# touched here; if a target cannot do a clean second compile, the `if compile`
+# below simply fails and CmpLog stays "unavailable" exactly as before.
+clean_source_tree() {
+  [ -n "${SRC:-}" ] && [ -d "$SRC" ] || return 0
+  for repo in "$SRC"/*/; do
+    [ -d "$repo" ] || continue
+    # Never clean the engines: the next compile copies libAFLDriver.a and
+    # afl-compiler-rt.o out of $SRC/aflplusplus, which has no .git to restore from.
+    case "$(basename "$repo")" in
+      aflplusplus|fuzztest|honggfuzz|libfuzzer|centipede) continue ;;
+    esac
+    if [ -d "$repo/.git" ]; then
+      git -C "$repo" clean -dfx >/dev/null 2>&1 || true
+      git -C "$repo" checkout -- . >/dev/null 2>&1 || true
+    else
+      make -C "$repo" distclean >/dev/null 2>&1 \
+        || make -C "$repo" clean >/dev/null 2>&1 || true
+      find "$repo" \( -name '*.o' -o -name '*.lo' -o -name '*.a' -o -name '*.la' \) \
+        -delete >/dev/null 2>&1 || true
+    fi
+  done
+}
+
+if ! compile; then
+  # Only the pinned upgrade can be retried; the base toolchain failing is a real failure.
+  backup="${AFLPP_BASE_BACKUP:-/opt/crs-aflplusplus-base}"
+  [ -f "$SRC/aflplusplus/.crs-aflpp-version" ] && [ -d "$backup" ] || exit 1
+  echo "[build_afl] target does not compile under the upgraded AFL++; using the base toolchain" >&2
+  rm -rf "$SRC/aflplusplus"
+  mv "$backup" "$SRC/aflplusplus"
+  clean_source_tree
+  compile
+fi
+
+clean_source_tree
+
+# Build a separate CmpLog-instrumented companion set. This is optional and
+# fail-open because not every target build system tolerates a second compile.
+cmp_out="$(mktemp -d)"
+cmp_status="unavailable"
+if OUT="$cmp_out" AFL_LLVM_CMPLOG=1 compile; then
+  for candidate in "$cmp_out"/*; do
+    [ -f "$candidate" ] || continue
+    name="$(basename "$candidate")"
+    if [ -x "$candidate" ] && [ -x "$normal_out/$name" ]; then
+      # grep without -q: with pipefail an early grep exit fails the pipeline on SIGPIPE.
+      if strings "$candidate" | grep -E "__cmplog_(ins|rtn|routine)" >/dev/null; then
+        cp "$candidate" "$normal_out/$name.cmplog"
+        cmp_status="available-hooks-confirmed"
+      elif [ "$cmp_status" != "available-hooks-confirmed" ]; then
+        cmp_status="unavailable-no-hooks"
+      fi
+    fi
+  done
+fi
+OUT="$normal_out"
+printf '{"status":"%s","instrumentation":"AFL_LLVM_CMPLOG=1"}\n' \
+  "$cmp_status" > "$OUT/cmplog-availability.json"
+
+# Bug-pass oracle variant (AFL++ 5.x only): SCALAR_SLICE rewards arithmetic that
+# feeds allocation sizes / indices / copy lengths; SLACK rewards comparisons that
+# barely pass. ALLOCSIZE is left out (the runtime disables it under ASan). Built
+# fail-open into <harness>.bugpass; crs-afl fuzzes it when present. The plain
+# binary stays the fallback, so a pass bug never costs the AFL lane.
+bug_status="unavailable"
+aflpp_version="$(cat "${SRC:-/src}/aflplusplus/.crs-aflpp-version" 2>/dev/null || true)"
+if [ -n "$aflpp_version" ]; then
+  clean_source_tree
+  bug_out="$(mktemp -d)"
+  if OUT="$bug_out" AFL_LLVM_BUG_SCALAR_SLICE=1 AFL_LLVM_BUG_SLACK=1 compile; then
+    for candidate in "$bug_out"/*; do
+      [ -f "$candidate" ] || continue
+      name="$(basename "$candidate")"
+      if [ -x "$candidate" ] && [ -x "$normal_out/$name" ]; then
+        cp "$candidate" "$normal_out/$name.bugpass"
+        bug_status="available"
+      fi
+    done
+  else
+    bug_status="unavailable-build-failed"
+  fi
+  OUT="$normal_out"
+else
+  bug_status="unavailable-base-toolchain"
+fi
+printf '{"status":"%s","aflpp_version":"%s","instrumentation":"AFL_LLVM_BUG_SCALAR_SLICE=1 AFL_LLVM_BUG_SLACK=1"}\n' \
+  "$bug_status" "${aflpp_version:-base}" > "$OUT/bugpass-availability.json"
+
+test -x "$OUT/afl-fuzz"
+test -x "$OUT/afl-showmap"
+libCRS submit-build-output "$OUT" afl

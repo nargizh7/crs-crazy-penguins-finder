@@ -1,0 +1,50 @@
+##############################################################################
+#                        CRS Compose Configuration                           #
+#                    Example for crs-finder-claude-code                       #
+##############################################################################
+#
+# Two auth paths are shown below. Default is OAuth; uncomment the llm_config
+# block (and drop CLAUDE_CODE_OAUTH_TOKEN) to use an internal LiteLLM proxy.
+# The repository's runnable local profile is configs/finder-claude-code.yaml.
+##############################################################################
+
+# --- General Settings -------------------------------------------------------
+run_env: local
+docker_registry: local
+
+# --- Infrastructure ---------------------------------------------------------
+oss_crs_infra:
+  cpuset: "0-1"
+  memory: "8G"
+
+# --- LLM Configuration ------------------------------------------------------
+# Default (OAuth): leave llm_config unset and provide CLAUDE_CODE_OAUTH_TOKEN
+# below (run `claude setup-token` on the host first).
+#
+# LiteLLM alternative: uncomment, point config_path at a LiteLLM config, remove
+# CLAUDE_CODE_OAUTH_TOKEN, and export the upstream provider key.
+# llm_config:
+#   litellm:
+#     mode: internal
+#     internal:
+#       config_path: /absolute/path/to/litellm-config.yaml
+
+# --- CRS (crs-finder-claude-code) ------------------------------------------
+crs-finder-claude-code:
+  source:
+    local_path: /path/to/crs-finder-claude-code     # UPDATE: local filesystem path
+  cpuset: "2-7"                                      # UPDATE: available CPU cores
+  memory: "16G"                                      # UPDATE: available memory
+  llm_budget: 10                                     # LLM budget in USD (LiteLLM mode)
+  additional_env:
+    CRS_AGENT: claude_code
+    CRS_RUN_BUDGET: "1800"
+    CRS_COST_CEILING_USD: "50"
+    CRS_MAX_VARIANTS_PER_SIGNATURE: "1"
+    CRS_MAX_UNSUPPORTED_VARIANTS_PER_SIGNATURE: "1"
+    CRS_MAX_SLOW_REPLAYS_PER_FAMILY: "2"
+    CRS_RAW_BACKPRESSURE: "true"
+    CRS_RAW_BACKLOG_HIGH_WATER: "64"
+    CRS_RAW_BACKLOG_LOW_WATER: "16"
+    ANTHROPIC_MODEL: claude-opus-4-8
+    CLAUDE_CODE_OAUTH_TOKEN: "${CLAUDE_CODE_OAUTH_TOKEN}"   # remove for LiteLLM mode

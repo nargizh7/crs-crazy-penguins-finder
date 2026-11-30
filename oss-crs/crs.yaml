@@ -1,0 +1,185 @@
+name: crs-crazy-penguins-finder
+type:
+- bug-finding
+version: 1.0.0
+
+# No prepare_phase: the runner builds FROM the framework-provided
+# base_runner_image at run time and installs its own tooling.
+
+target_build_phase:
+- name: build
+  dockerfile: oss-crs/dockerfiles/builder.Dockerfile
+  outputs:
+  - build
+  - src
+- name: coverage-build
+  dockerfile: oss-crs/dockerfiles/coverage-builder.Dockerfile
+  outputs:
+  - coverage
+- name: afl-build
+  dockerfile: oss-crs/dockerfiles/afl-builder.Dockerfile
+  outputs:
+  - afl
+- name: debug-build
+  dockerfile: oss-crs/dockerfiles/debug-builder.Dockerfile
+  outputs:
+  - debug
+- name: codeql-build
+  dockerfile: oss-crs/dockerfiles/codeql-builder.Dockerfile
+  outputs:
+  - codeql
+
+crs_run_phase:
+  main:
+    dockerfile: oss-crs/dockerfiles/runner.Dockerfile
+    additional_env:
+      # Defaults; override in the compose file's additional_env.
+      CRS_AGENT: claude_code
+      # Which entrypoint the multiplexer (crs/entrypoint/entrypoint.sh) runs.
+      # run_crs is the Finder; run_fuzzer_only is the matched no-LLM control; the
+      # rest are isolated tool probes for manual debugging (see entrypoint.sh).
+      # Options: run_crs | run_fuzzer_only | test_gdb | test_codeql |
+      #          test_fuzz | test_afl | test_coverage | idle
+      CRS_ENTRYPOINT: run_crs
+      CRS_RUN_BUDGET: "28200"
+      CRS_COST_CEILING_USD: "50"
+      # Plateau self-stop stays off; the evaluator also ends runs once every CPV is in.
+      # The opt-in self-stop heuristics ended 5 of 6 v3 runs 2 h after the last
+      # crash family with up to 5.6 h left, on a plateau signal that was never
+      # re-measured. Keep this false; the stall stop below replaces it.
+      CRS_SELF_STOP: "false"
+      # Stall stop: end the trial after 3 active Finder hours with no newly
+      # submitted, locally replayed PoV, counted from the start or the latest new
+      # PoV, and never while a staged crash awaits replay. Set to "0" to use the
+      # whole run budget; this is not an organizer verdict.
+      CRS_STALL_STOP_HOURS: "3"
+      # LLM worker lane: concurrency is what measured burn per worker allows under
+      # the pace that spends the remaining budget by the run's expected end (the
+      # deadline or the stall stop, allocator.py),
+      # at most one worker per open area. CRS_MAX_WORKERS is only the hardware
+      # ceiling. The replay backlog and fuzzer liveness do not throttle it.
+      CRS_MAX_WORKERS: "6"
+      # DeepSeek V4.1-Flash runs every lane: every CPV found in the archived runs
+      # came from DeepSeek or the fuzzer, while GLM sessions almost never
+      # succeeded. The Claude Code harness remains; no Claude model is configured.
+      CRS_MODEL_GENERATOR: deepseek/deepseek-v4.1-flash
+      CRS_MODEL_GENERATOR_FIX: deepseek/deepseek-v4.1-flash
+      CRS_MODEL_REASONING: deepseek/deepseek-v4.1-flash
+      CRS_MODEL_OFFENSIVE: deepseek/deepseek-v4.1-flash
+      CRS_MODEL_FALLBACK: deepseek/deepseek-v4.1-flash
+      CRS_MODEL_ROTATION: deepseek/deepseek-v4.1-flash
+      # The cheap-to-strong cascade needs two models; with one it only re-runs tasks.
+      CRS_MODEL_CASCADE: "false"
+      CRS_MODEL_CHEAP: deepseek/deepseek-v4.1-flash
+      # No fixed money share, time reserve or attempt cap: the allocator gives
+      # each task a paced share of the money left (passed to Claude Code as
+      # --max-budget-usd) and prefers the tier with the better measured yield.
+      # Match the per-token prices in configs/litellm-config.yaml. The gateway's
+      # /key/info spend remains authoritative when available.
+      CRS_MODEL_CHEAP_INPUT_COST_PER_TOKEN: "0.0000003"
+      CRS_MODEL_CHEAP_CACHE_READ_COST_PER_TOKEN: "0.000000006"
+      CRS_MODEL_CHEAP_CACHE_WRITE_COST_PER_TOKEN: "0.0000003"
+      CRS_MODEL_CHEAP_OUTPUT_COST_PER_TOKEN: "0.0000012"
+      CRS_MAX_VARIANTS_PER_SIGNATURE: "1"
+      # Identity is crash site + first caller in another file; this caps routes per site.
+      CRS_MAX_CALLERS_PER_SITE: "3"
+      # The evaluator counts a libFuzzer timeout as a crash (atlanta-file cpv_1 is one).
+      CRS_MAX_TIMEOUT_POVS_PER_HARNESS: "3"
+      # Fork-mode libFuzzer ignores -reload, so it restarts to load merged seeds.
+      CRS_PRIMARY_RELOAD_SECONDS: "1800"
+      CRS_MAX_UNSUPPORTED_VARIANTS_PER_SIGNATURE: "1"
+      CRS_MAX_SLOW_REPLAYS_PER_FAMILY: "2"
+      # Raw fuzzer artifacts are executed in-container first (CRS_LOCAL_TRIAGE);
+      # only sanitizer findings go to the two sidecar replays, which run
+      # concurrently on this pool. Authored PoCs still review inline first.
+      CRS_LOCAL_TRIAGE: "true"
+      CRS_REPLAY_WORKERS: "4"
+      # Backpressure is a short brake while the gate catches up, never a stop: the
+      # count excludes sidecars (the phantom that kept v3 fuzzers paused for whole
+      # runs) and any pause is released after CRS_RAW_BACKLOG_MAX_PAUSE_SECONDS.
+      CRS_RAW_BACKPRESSURE: "true"
+      CRS_RAW_BACKLOG_HIGH_WATER: "256"
+      CRS_RAW_BACKLOG_LOW_WATER: "64"
+      CRS_RAW_BACKLOG_MAX_PAUSE_SECONDS: "300"
+      # Corpus hygiene: bounded merge batches with an explicit RSS limit (the
+      # default 2 GiB killed every merge and coverage replay in the v3 runs), and
+      # a live-corpus minimization every 30 min once it holds 5k+ units. AFL's
+      # queue reaches the shared corpus only through screening + coverage merge.
+      CRS_MERGE_BATCH: "200"
+      CRS_MERGE_RSS_LIMIT_MB: "8192"
+      CRS_COVERAGE_RSS_LIMIT_MB: "8192"
+      CRS_COVERAGE_CHUNK: "400"
+      CRS_CORPUS_MINIMIZE_SECONDS: "1800"
+      CRS_CORPUS_MINIMIZE_MIN_FILES: "5000"
+      CRS_ENABLE_AFL: "true"
+      # Harness-reachable code leads the first pass: the project files the harness
+      # #includes or calls directly become `harness-callee` areas (priority 140-160)
+      # and their first visit is a hypothesis task, not a coverage-gap task. In five
+      # sqlite3 runs ext/misc/rot13.c (cpv_0) never had an area and shell.c
+      # (cpv_1) only got coverage tasks. Keyword-like string literals from those
+      # files are appended to the shipped dictionary (sql.dict has no `rot13`,
+      # `GENERATED` or `json`) and fed to libFuzzer, both side slots and AFL.
+      CRS_HARNESS_CALLEE_AREAS: "true"
+      CRS_AUTO_DICT: "true"
+      # Model-independence layer (research sweep 2026-11-03). Precomputed program
+      # facts and execution feedback do the work a weak model would otherwise have
+      # to reason out. All deterministic, no runtime network.
+      #   crs-src facts tool: the static call graph is persisted at boot for the
+      #     worker CLI (def/callers/callees/chain/reach). No knob; always on.
+      #   Chain trace: after a candidate does not crash, name the first route
+      #     function it never executed (crs-coverage --trace-input).
+      CRS_TRACE_SECONDS: "600"
+      CRS_TRACE_TIMEOUT: "90"
+      #   Directed per-candidate loop: the focus slot takes the worker's near-miss
+      #     seeds for its site and rotates early when it stops making progress
+      #     toward it (FuzzingBrain V2's top-ablation component).
+      CRS_FOCUS_STALL_SECONDS: "900"
+      #   CodeQL off the boot path: fetch the build-output DB (free, built before
+      #     oss-crs run) and run the security suite in a thread; findings become
+      #     scheduler targets, not just prompt text. v3 recorded 0 CodeQL findings.
+      CRS_CODEQL_BACKGROUND: "true"
+      CRS_CODEQL_SECURITY_TIMEOUT: "1800"
+      #   AFL++ 5.x bug-pass binary (arithmetic-into-size + tight-comparison
+      #     oracles), built fail-open in the afl-build phase; the plain binary is
+      #     the fallback. Finals Q&A confirmed newer pinned engines are allowed and
+      #     image-build time is not charged against the run budget.
+      CRS_AFL_BUGPASS: "true"
+      # Enabled 2026-09-30 (#4): runs up to 2 extra libFuzzer SIDE instances with
+      # -use_value_profile=1 (fuzz_supervisor.py:138-154), only when spare side-CPU
+      # budget exists, so the main fuzzer is unaffected. Value-profile beats
+      # comparison/magic-byte guards -> finds bugs the weak GLM driver cannot reason
+      # to. Needs trace-cmp instrumentation (standard in -fsanitize=fuzzer builds);
+      # a target without it simply gets no extra signal, never a crash.
+      CRS_LIBFUZZER_VALUE_PROFILE: "true"
+      # Targeted fuzzing: every CRS_FOCUS_SECONDS the value-profile side slot is
+      # re-pointed (libFuzzer -focus_function) at the function the best open reach
+      # record names, else the top area's first function; it returns to plain value
+      # profiling when there is nothing to aim at. Highest-impact component in the
+      # FuzzingBrain V2 ablation (arXiv 2605.21779); the main fuzzer is untouched.
+      CRS_FOCUS_SECONDS: "1200"
+      # Exact-target coverage scheduling: bound the number of static operations,
+      # corpus inputs, and worker-generated inputs measured per controller step.
+      CRS_COVERAGE_TARGETS: "64"
+      CRS_CLOSEST_INPUT_SAMPLES: "6"
+      CRS_CLOSEST_INPUT_SECONDS: "30"
+      CRS_WORKER_MEASURE_INPUTS: "8"
+      CRS_ENABLE_DELTA_FOCUS: "false"
+
+supported_target:
+  mode:
+  - full
+  - delta
+  language:
+  - c
+  - c++
+  # The qualification set runs atlanta-pcre2-full-01 under `undefined`; its
+  # cpv_2 is a UBSan signed-integer overflow that an address-only trial never sees.
+  sanitizer:
+  - address
+  - undefined
+  architecture:
+  - x86_64
+
+# Finder model routes via the evaluator's LiteLLM proxy.
+required_llms:
+  - deepseek/deepseek-v4.1-flash

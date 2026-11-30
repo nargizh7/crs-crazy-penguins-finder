@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "crs-finder-claude-code"
+version = "1.0.0"
+description = "Claude Code bug-finding CRS with deterministic candidate verification"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [{ name = "Team Atlanta" }]
+dependencies = [
+    "jinja2>=3.0",   # renders crs/CLAUDE.md.j2 in crs.src.prompts.build_claude_md
+    "z3-solver==5.1.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest==9.1.1",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[project.scripts]
+crs-coverage = "crs.tools.coverage:main"
+crs-fuzz = "crs.tools.fuzzer:main"
+crs-afl = "crs.tools.afl:main"
+crs-codeql = "crs.tools.codeql:main"
+crs-gen = "crs.tools.gen:main"
+crs-src = "crs.tools.src_facts:main"
+
+[tool.setuptools.packages.find]
+include = ["crs", "crs.*"]
+
+[tool.setuptools.package-data]
+# Ship the CLAUDE.md template (crs/CLAUDE.md.j2), the Claude Code skill files
+# (crs/skills/<name>/SKILL.md plus any bundled deterministic child scripts such as
+# skills/run-pov/verify.py), subagent definitions (crs/agents/<name>.md) and the
+# entrypoint role prompts (crs/roles/<name>.md) as package data so build_claude_md()
+# / install_skills() / install_agents() / load_role() can find them in the installed
+# package (runner image).
+crs = ["CLAUDE.md.j2", "CLAUDE-delta.md.j2", "skills/*/SKILL.md", "skills/*/*.py", "agents/*.md", "roles/*.md", "playbooks/*.md"]
